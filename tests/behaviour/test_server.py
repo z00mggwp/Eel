@@ -178,3 +178,7 @@ def test_functions_from_javascript_cannot_replace_eel(tmp_path):
         assert Page(port).call('add', 1, 2)['value'] == 3
         assert 'function "sleep" has the same name' in output(proc)
 
+def test_starting_does_not_wait_for_the_name_of_the_computer(tmp_path):
+    code = 'import socket\ndef slow(name=""):\n    raise SystemExit("asked the network for a name")\nsocket.getfqdn = slow\nimport gevent.socket\ngevent.socket.getfqdn = slow\n' + ADD
+    with app(tmp_path, code) as (port, _):
+        assert Page(port).call('add', 1, 2)['value'] == 3

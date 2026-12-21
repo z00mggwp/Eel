@@ -18,6 +18,7 @@ First release of the maintained fork.
 * An error in a JavaScript function called without a callback is printed at once. Before, Python waited for the whole timeout.
 * `js_result_timeout` is exact. It could take many times longer on Windows.
 * A callback given after the result has arrived is called.
+* Apps no longer wait for many seconds when starting on macOS, where the server asked the network for the name of the computer.
 * The server starts before the browser. If the port is in use, `eel.start()` raises an error without opening a window.
 * JavaScript functions named like a function of Eel, such as `sleep`, no longer break Eel. A message explains how to rename them.
 * `eel.expose()` in JavaScript works with async functions without a name argument.

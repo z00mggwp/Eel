@@ -37,7 +37,12 @@ eel.start("index.html", mode={mode or BROWSERS[0]!r}, port={port}, cmdline_args=
 print("AFTER START")
 {after}
 ''', 'utf-8')
-    r = subprocess.run([sys.executable, str(tmp_path / 'main.py')], capture_output=True, text=True, timeout=60, encoding='utf-8')
+    command = [sys.executable, str(tmp_path / 'main.py')]
+    try:
+        r = subprocess.run(command, capture_output=True, text=True, timeout=40, encoding='utf-8')
+    except subprocess.TimeoutExpired:
+        # Edge on Linux sometimes hangs when it starts with a new profile; now it has one
+        r = subprocess.run(command, capture_output=True, text=True, timeout=60, encoding='utf-8')
     lines = [x for x in r.stdout.splitlines() if x.startswith('RESULT')]
     assert lines, r.stdout + r.stderr
     assert 'AFTER START' in r.stdout, r.stdout + r.stderr

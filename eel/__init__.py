@@ -386,7 +386,9 @@ def start(
     # reported here instead of showing a window of another app
     global _server, _stopping
     _stopping = False
-    server = _server = gvt.pywsgi.WSGIServer((HOST, int(_start_args['port'])), app, handler_class=WebSocketHandler)
+    # Without SERVER_NAME, gevent asks the network for the name of this computer, which can take many seconds on macOS
+    server = _server = gvt.pywsgi.WSGIServer((HOST, int(_start_args['port'])), app, handler_class=WebSocketHandler,
+                                             environ={'SERVER_NAME': HOST})
     server.start()
     _start_args['port'] = server.server_port    # Was 0 if the port is picked automatically
 
