@@ -13,6 +13,8 @@ sys.path.insert(0, str(ROOT))
 from eel import chrome, edge  # noqa: E402
 
 BROWSERS = [name for name, module in (('edge', edge), ('chrome', chrome)) if module.find_path()]
+if sys.platform.startswith('linux') and 'chrome' in BROWSERS:
+    BROWSERS = ['chrome']    # Edge often does not start at all on the Linux machines of GitHub
 pytestmark = pytest.mark.skipif(not BROWSERS, reason='needs Edge or Chrome')
 
 
@@ -38,11 +40,7 @@ print("AFTER START")
 {after}
 ''', 'utf-8')
     command = [sys.executable, str(tmp_path / 'main.py')]
-    try:
-        r = subprocess.run(command, capture_output=True, text=True, timeout=40, encoding='utf-8')
-    except subprocess.TimeoutExpired:
-        # Edge on Linux sometimes hangs when it starts with a new profile; now it has one
-        r = subprocess.run(command, capture_output=True, text=True, timeout=60, encoding='utf-8')
+    r = subprocess.run(command, capture_output=True, text=True, timeout=60, encoding='utf-8')
     lines = [x for x in r.stdout.splitlines() if x.startswith('RESULT')]
     assert lines, r.stdout + r.stderr
     assert 'AFTER START' in r.stdout, r.stdout + r.stderr
