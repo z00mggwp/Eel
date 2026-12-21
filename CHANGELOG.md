@@ -1,5 +1,45 @@
 # Change log
 
+### 0.19.0
+
+First release of the maintained fork.
+
+**Security**
+
+* Connections from other websites are refused. Before, any website that the user visited while an Eel app was running could call its exposed Python functions. Pages from `localhost` are still accepted, so development servers keep working. Use `allowed_origins` for pages hosted elsewhere.
+* Names found in JavaScript files are no longer run as Python code with `exec()`.
+
+**Fixed**
+
+* Messages which are sent at the same time no longer mix (`Invalid frame header`, upstream #536).
+* The app ends when a connection breaks without being closed (upstream #610, #318).
+* Apps without a console no longer crash when they open Edge or Electron (upstream #654, #626). The output of the browser is no longer sent to a pipe that nobody reads, which could freeze it.
+* Results and callbacks are no longer kept in memory forever, in Python and in JavaScript (upstream #542).
+* An error in a JavaScript function called without a callback is printed at once. Before, Python waited for the whole timeout.
+* `js_result_timeout` is exact. It could take many times longer on Windows.
+* A callback given after the result has arrived is called.
+* The server starts before the browser. If the port is in use, `eel.start()` raises an error without opening a window.
+* JavaScript functions named like a function of Eel, such as `sleep`, no longer break Eel. A message explains how to rename them.
+* `eel.expose()` in JavaScript works with async functions without a name argument.
+* `python -m eel` works with new versions of setuptools, which no longer have `pkg_resources`.
+
+**Added**
+
+* `eel.stop()` (upstream #564).
+* The page connects to Python again after a lost connection (idea from upstream #687). Calls made in the meantime are sent later.
+* Exposed JavaScript functions can be `async`; Python receives the value.
+* Edge is used when Chrome is not found. Edge also works on macOS and Linux (upstream #681). Browsers installed with Flatpak are found (upstream #534).
+* `jinja_globals` (upstream #217, #504, #756).
+* A PyInstaller hook, so that `eel.js` is included without options (upstream #175). cx_Freeze is supported (upstream #465).
+* Electron is also found in the `node_modules` folder of the project.
+
+**Changed**
+
+* Python 3.10 or newer is needed.
+* `bottle-websocket`, `future`, `pyparsing`, `typing_extensions` and `importlib_resources` are no longer needed. `eel.EXPOSED_JS_FUNCTIONS` is gone.
+* `node_modules` folders are not searched for exposed functions.
+* `eel.start(..., port=0)` with a taken port, or a missing browser, stops the server again before raising the error.
+
 ### 0.18.2
 
 * Switch from using `pkg_resources` to `importlib.resources`: https://github.com/python-eel/Eel/pull/766

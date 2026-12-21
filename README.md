@@ -1,12 +1,19 @@
 # Eel
 
-> [!CAUTION]
-> This project is effectively unmaintained. It has not received regular update in a number of years, and there are no plans by active maintainers for this to change. Please treat this project in that light and use it with careful consideration towards how you will secure and maintain anything you build using it.
+> [!NOTE]
+> This is a maintained fork of [python-eel/Eel](https://github.com/python-eel/Eel), which was archived in June 2025. It is an independent continuation and is not run by the original authors. Apps written for Eel 0.18 keep working on Python 3.10 and newer.
 
-[![PyPI version](https://img.shields.io/pypi/v/Eel?style=for-the-badge)](https://pypi.org/project/Eel/)
-[![PyPi Downloads](https://img.shields.io/pypi/dm/Eel?style=for-the-badge)](https://pypistats.org/packages/eel)
-![Python](https://img.shields.io/pypi/pyversions/Eel?style=for-the-badge)
-[![License](https://img.shields.io/pypi/l/Eel.svg?style=for-the-badge)](https://pypi.org/project/Eel/)
+**What changed in 0.19**
+
+- **Security:** other websites can no longer call your exposed Python functions while your app is running
+- No more `Invalid frame header` errors when large messages are sent at the same time
+- The app ends when the window is gone, also after a crash or a lost connection
+- The page connects again by itself, for example after the computer slept
+- Works in apps without a console (PyInstaller `--noconsole`); Edge is used when Chrome is not installed
+- New: `eel.stop()`, async JavaScript functions, `jinja_globals`, and `eel.js` is included by PyInstaller automatically
+- Starts about 9 times faster with a 3 MB JavaScript bundle, and needs 3 packages instead of 7
+
+See the [change log](CHANGELOG.md) for everything.
 
 Eel is a little Python library for making simple Electron-like offline HTML/JS GUI apps, with full access to Python capabilities and libraries.
 
@@ -51,16 +58,16 @@ Join Eel's users and maintainers on [Discord](https://discord.com/invite/3nqXPFX
 
 ## Install
 
-Install from pypi with `pip`:
+This fork is not on PyPI yet. `pip install eel` installs the old version. Install the fork from GitHub:
 
 ```shell
-pip install eel
+pip install "eel @ git+https://github.com/z00mggwp/Eel"
 ```
 
 To include support for HTML templating, currently using [Jinja2](https://pypi.org/project/Jinja2/#description):
 
 ```shell
-pip install eel[jinja2]
+pip install "eel[jinja2] @ git+https://github.com/z00mggwp/Eel"
 ```
 
 ## Usage
@@ -117,6 +124,19 @@ As of Eel v0.12.0, the following options are available to `start()`:
  - **shutdown_delay**, timer configurable for Eel's shutdown detection mechanism, whereby when any websocket closes, it waits `shutdown_delay` seconds, and then checks if there are now any websocket connections. If not, then Eel closes. In case the user has closed the browser and wants to exit the program. By default, the value of **shutdown_delay** is `1.0` second
 
 
+
+  - **allowed_origins**, a list of websites which may call your exposed functions, see [Security](#security). *Default: `None`*
+  - **jinja_globals**, a dictionary of variables and functions which are available in all Jinja2 templates. *Default: `None`*
+
+### Closing the app
+
+The app ends when its last window is closed. To end it from your code, for example with a "Quit" button, call `eel.stop()`. It closes the windows (in App Mode), stops the server and lets `eel.start()` return.
+
+### Security
+
+Browsers allow every website to connect to servers on your own computer. Eel therefore checks who is calling: only pages served by your app, and pages from `localhost` such as the development server of React or Vite, can call exposed functions.
+
+If your page is hosted somewhere else, add its address: `eel.start('index.html', allowed_origins=['https://my-app.example'])`. Never use `['*']` when your functions read files or run commands.
 
 ### Exposing functions
 

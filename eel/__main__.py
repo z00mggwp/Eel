@@ -1,7 +1,7 @@
 from __future__ import annotations
-import pkg_resources as pkg
 import PyInstaller.__main__ as pyi
 import os
+from pathlib import Path
 from argparse import ArgumentParser, Namespace
 from typing import List
 
@@ -28,12 +28,11 @@ web_folder: str = args.web_folder
 print("Building executable with main script '%s' and web folder '%s'...\n" %
       (main_script, web_folder))
 
-eel_js_file: str = pkg.resource_filename('eel', 'eel.js')
+eel_js_file: str = str(Path(__file__).with_name('eel.js'))
 js_file_arg: str = '%s%seel' % (eel_js_file, os.pathsep)
 web_folder_arg: str = '%s%s%s' % (web_folder, os.pathsep, web_folder)
 
-needed_args: List[str] = ['--hidden-import', 'bottle_websocket',
-                          '--add-data', js_file_arg, '--add-data', web_folder_arg]
+needed_args: List[str] = ['--add-data', js_file_arg, '--add-data', web_folder_arg]
 full_args: List[str] = [main_script] + needed_args + unknown_args
 print('Running:\npyinstaller', ' '.join(full_args), '\n')
 

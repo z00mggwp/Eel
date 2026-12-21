@@ -1,28 +1,26 @@
 from __future__ import annotations
-import platform
-import subprocess as sps
 import sys
-from typing import List
+from typing import List, Optional
 
+from eel import launch
 from eel.types import OptionsDictT
+
+# Every browser specific module must define run(), find_path() and name like this
 
 name: str = 'Edge'
 
 
-def run(_path: str, options: OptionsDictT, start_urls: List[str]) -> None:
-    if not isinstance(options['cmdline_args'], list):
-        raise TypeError("'cmdline_args' option must be of type List[str]")
-    args: List[str] = options['cmdline_args']
-    if options['app_mode']:
-        cmd = 'start msedge --app={} '.format(start_urls[0])
-        cmd = cmd + (" ".join(args))
-        sps.Popen(cmd, stdout=sys.stdout, stderr=sys.stderr, stdin=sps.PIPE, shell=True)
-    else:
-        cmd = "start msedge --new-window "+(" ".join(args)) +" "+(start_urls[0])
-        sps.Popen(cmd,stdout=sys.stdout, stderr=sys.stderr, stdin=sps.PIPE, shell=True)
+def run(path: str, options: OptionsDictT, start_urls: List[str]) -> None:
+    launch.run_chromium(path, options['cmdline_args'], options['app_mode'], start_urls)
 
-def find_path() -> bool:
-    if platform.system() == 'Windows':
-        return True
 
-    return False
+def find_path() -> Optional[str]:
+    if sys.platform == 'win32':
+        return launch.find_windows('msedge.exe', ['Microsoft/Edge/Application'])
+    elif sys.platform == 'darwin':
+        return launch.find_mac('Microsoft Edge')
+    elif sys.platform.startswith('linux'):
+        return launch.find_linux(
+            ['microsoft-edge', 'microsoft-edge-stable', 'microsoft-edge-beta', 'microsoft-edge-dev'],
+            ['com.microsoft.Edge'])
+    return None

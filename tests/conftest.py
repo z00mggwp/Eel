@@ -3,13 +3,15 @@ import platform
 from unittest import mock
 
 import pytest
-from selenium import webdriver
-from selenium.webdriver.chrome.service import Service as ChromeService
-from webdriver_manager.chrome import ChromeDriverManager
 
 
 @pytest.fixture
 def driver():
+    # Imported here, so that the tests without a browser do not need selenium
+    from selenium import webdriver
+    from selenium.webdriver.chrome.service import Service as ChromeService
+    from webdriver_manager.chrome import ChromeDriverManager
+
     TEST_BROWSER = os.environ.get("TEST_BROWSER", "chrome").lower()
 
     if TEST_BROWSER == "chrome":

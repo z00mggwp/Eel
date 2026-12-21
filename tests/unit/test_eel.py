@@ -1,9 +1,9 @@
 import eel
 import pytest
-from tests.utils import TEST_DATA_DIR
+from pathlib import Path
 
 # Directory for testing eel.__init__
-INIT_DIR = TEST_DATA_DIR / 'init_test'
+INIT_DIR = Path(__file__).parents[1] / 'data' / 'init_test'
 
 
 @pytest.mark.parametrize('js_code, expected_matches', [
@@ -14,16 +14,21 @@ INIT_DIR = TEST_DATA_DIR / 'init_test'
     ((INIT_DIR / 'sample.html').read_text(), ['say_hello_js']),
     ((INIT_DIR / 'App.tsx').read_text(), ['say_hello_js', 'show_log']),
     ((INIT_DIR / 'hello.html').read_text(), ['say_hello_js', 'js_random']),
+    ('eel.expose(async function load(a, b) { return [a, b]; });', ['load']),
+    ('eel.expose((a, b) => a + ")" + b, `pick`)', ['pick']),
+    ('eel.expose(s => s.replace(/"/g, ""), "unquote")', ['unquote']),
+    ('eel.expose(f, /* the name */ "named")', ['named']),
+    ('eel.expose(f, "not a name"); eel.expose(; myeel.expose(g)', []),
 ])
 def test_exposed_js_functions(js_code, expected_matches):
-    """Test the PyParsing PEG against several specific test cases."""
-    matches = eel.EXPOSED_JS_FUNCTIONS.parseString(js_code).asList()
+    """Test the search for exposed functions against several specific test cases."""
+    matches = list(eel._find_exposed_js_functions(js_code))
     assert matches == expected_matches, f'Expected {expected_matches} (found: {matches}) in: {js_code}'
 
 
 def test_init():
     """Test eel.init() against a test directory and ensure that all JS functions are in the global _js_functions."""
     eel.init(path=INIT_DIR)
-    result = eel._js_functions.sort()
-    functions = ['show_log', 'js_random', 'show_log_alt', 'say_hello_js'].sort()
+    result = sorted(eel._js_functions)
+    functions = ['js_random', 'say_hello_js', 'show_log', 'show_log_alt']
     assert result == functions, f'Expected {functions} (found: {result}) in {INIT_DIR}'

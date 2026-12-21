@@ -1,4 +1,4 @@
-eel = {
+window.eel = {
     _host: window.location.origin,
 
     set_host: function (hostname) {
@@ -7,9 +7,7 @@ eel = {
 
     expose: function(f, name) {
         if(name === undefined){
-            name = f.toString();
-            let i = 'function '.length, j = name.indexOf('(');
-            name = name.substring(i, j).trim();
+            name = f.name;
         }
 
         eel._exposed_functions[name] = f;
@@ -31,23 +29,20 @@ eel = {
 
     _mock_queue: [],
 
-    _mock_py_functions: function() {
-        for(let i = 0; i < eel._py_functions.length; i++) {
-            let name = eel._py_functions[i];
-            eel[name] = function() {
-                let call_object = eel._call_object(name, arguments);
-                eel._mock_queue.push(call_object);
-                return eel._call_return(call_object);
-            }
+    _import_py_function: function(name) {
+        eel[name] = function() {
+            let call_object = eel._call_object(name, arguments);
+            eel._send(call_object);
+            return eel._call_return(call_object);
         }
     },
 
-    _import_py_function: function(name) {
-        let func_name = name;
-        eel[name] = function() {
-            let call_object = eel._call_object(func_name, arguments);
-            eel._websocket.send(eel._toJSON(call_object));
-            return eel._call_return(call_object);
+    // Sends a message, or keeps it until there is a connection
+    _send: function(message) {
+        if(eel._websocket && eel._websocket.readyState === WebSocket.OPEN) {
+            eel._websocket.send(eel._toJSON(message));
+        } else {
+            eel._mock_queue.push(message);
         }
     },
 
@@ -103,62 +98,115 @@ eel = {
         }
     },
 
+    // Sends the result of an exposed function to Python
+    _answer: function(call, status, value) {
+        let message = {'return': call, 'status': status};
+        if(status === 'ok') {
+            message.value = value;
+        } else {
+            message.error = value && value.message !== undefined ? value.message : String(value);
+            message.stack = value && value.stack;
+        }
+        eel._send(message);
+    },
+
+    _on_message: function(message) {
+        if('call' in message) {
+            // Python making a function call into us
+            if(message.name in eel._exposed_functions) {
+                try {
+                    let return_val = eel._exposed_functions[message.name](...message.args);
+                    if(return_val && typeof return_val.then === 'function') {
+                        // An async function: Python gets the value, not the promise
+                        return_val.then(v => eel._answer(message.call, 'ok', v), err => eel._answer(message.call, 'error', err));
+                    } else {
+                        eel._answer(message.call, 'ok', return_val);
+                    }
+                } catch(err) {
+                    eel._answer(message.call, 'error', err);
+                }
+            }
+        } else if('return' in message) {
+            // Python returning a value to us
+            let callback = eel._call_return_callbacks[message['return']];
+            delete eel._call_return_callbacks[message['return']];
+            if(callback && message['status'] === 'ok') {
+                callback.resolve(message.value);
+            } else if(callback && callback.reject) {
+                callback.reject(message['error']);
+            }
+        } else if('stop' in message) {
+            // eel.stop() was called
+            eel._stopped = true;
+            window.close();
+        } else {
+            throw 'Invalid message ' + message;
+        }
+    },
+
+    _stopped: false,
+
+    _attempts: 0,
+
+    _connect: function() {
+        let websocket_addr = (eel._host + '/eel').replace('http', 'ws');
+        websocket_addr += ('?page=' + window.location.pathname.substring(1));
+        let websocket = eel._websocket = new WebSocket(websocket_addr);
+
+        websocket.onopen = function() {
+            eel._attempts = 0;
+            while(eel._mock_queue.length > 0 && websocket.readyState === WebSocket.OPEN) {
+                websocket.send(eel._toJSON(eel._mock_queue.shift()));
+            }
+        };
+
+        websocket.onmessage = function (e) {
+            eel._on_message(JSON.parse(e.data));
+        };
+
+        websocket.onclose = function(e) {
+            // Answers to calls that were already sent will never come. Calls which are still waiting are sent later.
+            let waiting = eel._mock_queue.map(message => String(message.call));
+            for(let id of Object.keys(eel._call_return_callbacks)) {
+                if(!waiting.includes(id)) {
+                    let callback = eel._call_return_callbacks[id];
+                    delete eel._call_return_callbacks[id];
+                    if(callback.reject) {
+                        callback.reject({errorText: 'The connection to Python was lost', errorTraceback: ''});
+                    }
+                }
+            }
+
+            // 1008: Python does not accept this website. Otherwise try again, for example after the computer slept.
+            if(e.code !== 1008 && !eel._stopped && eel._attempts < 40) {
+                eel._attempts += 1;
+                setTimeout(eel._connect, 250);
+            }
+        };
+    },
+
     _init: function() {
-        eel._mock_py_functions();
+        eel._py_functions.forEach(eel._import_py_function);
 
-        document.addEventListener("DOMContentLoaded", function(event) {
-            let page = window.location.pathname.substring(1);
-            eel._position_window(page);
+        let start = function() {
+            eel._position_window(window.location.pathname.substring(1));
+            eel._connect();
+        };
 
-            let websocket_addr = (eel._host + '/eel').replace('http', 'ws');
-            websocket_addr += ('?page=' + page);
-            eel._websocket = new WebSocket(websocket_addr);
-
-            eel._websocket.onopen = function() {
-                for(let i = 0; i < eel._py_functions.length; i++){
-                    let py_function = eel._py_functions[i];
-                    eel._import_py_function(py_function);
-                }
-
-                while(eel._mock_queue.length > 0) {
-                    let call = eel._mock_queue.shift();
-                    eel._websocket.send(eel._toJSON(call));
-                }
-            };
-
-            eel._websocket.onmessage = function (e) {
-                let message = JSON.parse(e.data);
-                if(message.hasOwnProperty('call') ) {
-                    // Python making a function call into us
-                    if(message.name in eel._exposed_functions) {
-                        try {
-                            let return_val = eel._exposed_functions[message.name](...message.args);
-                            eel._websocket.send(eel._toJSON({'return': message.call, 'status':'ok', 'value': return_val}));
-                        } catch(err) {
-                            debugger
-                            eel._websocket.send(eel._toJSON(
-                                {'return': message.call,
-                                'status':'error',
-                                'error': err.message,
-                                'stack': err.stack}));
-                        }
-                    }
-                } else if(message.hasOwnProperty('return')) {
-                    // Python returning a value to us
-                    if(message['return'] in eel._call_return_callbacks) {
-                        if(message['status']==='ok'){
-                            eel._call_return_callbacks[message['return']].resolve(message.value);
-                        }
-                        else if(message['status']==='error' &&  eel._call_return_callbacks[message['return']].reject) {
-                                eel._call_return_callbacks[message['return']].reject(message['error']);
-                        }
-                    }
-                } else {
-                    throw 'Invalid message ' + message;
-                }
-
-            };
+        window.addEventListener('pagehide', function() { eel._stopped = true; });
+        // The page can come back from the browser's memory after "Back"
+        window.addEventListener('pageshow', function(e) {
+            if(e.persisted) {
+                eel._stopped = false;
+                eel._connect();
+            }
         });
+
+        if(document.readyState === 'loading') {
+            document.addEventListener('DOMContentLoaded', start);
+        } else {
+            start();    // eel.js was added to the page later
+        }
     }
 };
 

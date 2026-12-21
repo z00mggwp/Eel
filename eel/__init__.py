@@ -1,46 +1,57 @@
 from __future__ import annotations
-from builtins import range
 import traceback
-from io import open
-from typing import Union, Any, Dict, List, Set, Tuple, Optional, Callable
-from typing_extensions import Literal
+import weakref
+from pathlib import Path
+from typing import Union, Any, Dict, Iterator, List, Literal, Set, Tuple, Optional, Callable
+from urllib.parse import urlsplit
 from eel.types import OptionsDictT, WebSocketT
 import gevent as gvt
+import gevent.event
+import gevent.lock
+import gevent.pywsgi
+from geventwebsocket.exceptions import WebSocketError
+from geventwebsocket.handler import WebSocketHandler
 import json as jsn
 import bottle as btl
-try:
-    import bottle_websocket as wbs
-except ImportError:
-    import bottle.ext.websocket as wbs
 import re as rgx
 import os
 import eel.browsers as brw
-import pyparsing as pp
 import random as rnd
 import sys
-import importlib_resources
-import socket
 import mimetypes
 
 
-mimetypes.add_type('application/javascript', '.js')
+# The Windows registry can hold wrong types for these, and then browsers refuse to run the files
+for _extension, _type in {'.js': 'application/javascript', '.mjs': 'application/javascript', '.css': 'text/css',
+                          '.html': 'text/html', '.svg': 'image/svg+xml', '.wasm': 'application/wasm'}.items():
+    mimetypes.add_type(_type, _extension)
 
-# https://setuptools.pypa.io/en/latest/pkg_resources.html
-#     Use of pkg_resources is deprecated in favor of importlib.resources
-# Migration guide: https://importlib-resources.readthedocs.io/en/latest/migration.html
-_eel_js_reference = importlib_resources.files('eel') / 'eel.js'
-with importlib_resources.as_file(_eel_js_reference) as _eel_js_path:
-    _eel_js: str = _eel_js_path.read_text(encoding='utf-8')
+_eel_js: str = Path(__file__).with_name('eel.js').read_text(encoding='utf-8')
+
+
+class _Result:
+    '''The answer of a JavaScript function, which may still be on its way.'''
+
+    def __init__(self) -> None:
+        self.ready = gvt.event.Event()
+        self.ok = True
+        self.value: Any = None
+        self.stack: Any = None
+
 
 _websockets: List[Tuple[Any, WebSocketT]] = []
-_call_return_values: Dict[Any, Any] = {}
+_send_locks: Dict[int, gvt.lock.BoundedSemaphore] = {}
+_call_return_values: Dict[float, _Result] = {}
 _call_return_callbacks: Dict[float, Tuple[Callable[..., Any], Optional[Callable[..., Any]]]] = {}
 _call_number: int = 0
 _exposed_functions: Dict[Any, Any] = {}
 _js_functions: List[Any] = []
+_js_api: Dict[str, Callable[..., Any]] = {}    # What eel.some_js_function refers to, see __getattr__()
 _mock_queue: List[Any] = []
 _mock_queue_done: Set[Any] = set()
 _shutdown: Optional[gvt.Greenlet] = None    # Later assigned as global by _websocket_close()
+_server: Optional[gvt.pywsgi.WSGIServer] = None    # Later assigned as global by start()
+_stopping: bool = False
 root_path: str                              # Later assigned as global by init()
 
 # The maximum time (in milliseconds) that Python will try to retrieve a return value for functions executing in JS
@@ -116,20 +127,57 @@ def expose(name_or_function: Optional[Callable[..., Any]] = None) -> Callable[..
         return function
 
 
-# PyParsing grammar for parsing exposed functions in JavaScript code
-# Examples: `eel.expose(w, "func_name")`, `eel.expose(func_name)`, `eel.expose((function (e){}), "func_name")`
-EXPOSED_JS_FUNCTIONS: pp.ZeroOrMore = pp.ZeroOrMore(
-    pp.Suppress(
-        pp.SkipTo(pp.Literal('eel.expose('))
-        + pp.Literal('eel.expose(')
-        + pp.Optional(
-            pp.Or([pp.nestedExpr(), pp.Word(pp.printables, excludeChars=',')]) + pp.Literal(',')
-        )
-    )
-    + pp.Suppress(pp.Regex(r'["\']?'))
-    + pp.Word(pp.printables, excludeChars='"\')')
-    + pp.Suppress(pp.Regex(r'["\']?\s*\)')),
-)
+def _split_arguments(code: str, start: int) -> Optional[List[str]]:
+    '''The arguments of a JavaScript call whose opening bracket is right before `start`, or `None` if it never ends.'''
+    out: List[str] = []
+    depth = 0
+    begin = i = start
+    while i < len(code):
+        c = code[i]
+        if c in '"\'`':
+            i += 1
+            while i < len(code) and code[i] != c:
+                i += 2 if code[i] == '\\' else 1
+        elif code.startswith('//', i):
+            i = code.find('\n', i)
+            if i < 0:
+                return None
+        elif code.startswith('/*', i):
+            i = code.find('*/', i) + 1
+            if i <= 0:
+                return None
+        elif c in '([{':
+            depth += 1
+        elif c in ')]}':
+            if depth == 0:
+                return out + [code[begin:i]]
+            depth -= 1
+        elif c == ',' and depth == 0:
+            out.append(code[begin:i])
+            begin = i + 1
+        i += 1
+    return None
+
+
+def _find_exposed_js_functions(code: str) -> Iterator[str]:
+    '''Names given to `eel.expose()` in JavaScript code.
+
+    Examples: `eel.expose(w, "func_name")`, `eel.expose(func_name)`, `eel.expose((function (e){}), "func_name")`
+    '''
+    for match in rgx.finditer(r'\beel\.expose\(', code):
+        arguments = _split_arguments(code, match.end())
+        if arguments is None:
+            # Quotes inside a regular expression can confuse the reader; the name is still easy to find
+            simple = rgx.compile(r',\s*["\']([^"\']+)["\']\s*\)').search(code, match.end())
+            name = simple[1] if simple else ''
+        else:
+            arguments = [rgx.sub(r'/\*.*?\*/', '', a, flags=rgx.S).strip() for a in arguments]
+            arguments = [a for a in arguments if a]
+            name = arguments[min(1, len(arguments) - 1)] if arguments else ''
+            named = rgx.match(r'\(*\s*(?:async\s+)?function\s*\*?\s*(\w+)\s*\(', name)
+            name = named[1] if named else name.strip('"\'` \t\r\n')
+        if name.isidentifier():
+            yield name
 
 
 def init(
@@ -157,25 +205,24 @@ def init(
     global root_path, _js_functions, _js_result_timeout
     root_path = _get_real_path(path)
 
-    js_functions = set()
-    for root, _, files in os.walk(root_path):
+    js_functions: Set[str] = set()
+    for root, folders, files in os.walk(root_path):
+        # Installed packages are not part of the app, and there can be thousands of files
+        folders[:] = [f for f in folders if f != 'node_modules']
         for name in files:
             if not any(name.endswith(ext) for ext in allowed_extensions):
                 continue
 
             try:
                 with open(os.path.join(root, name), encoding='utf-8') as file:
-                    contents = file.read()
-                    expose_calls = set()
-                    matches = EXPOSED_JS_FUNCTIONS.parseString(contents).asList()
-                    for expose_call in matches:
-                        # Verify that function name is valid
-                        msg = "eel.expose() call contains '(' or '='"
-                        assert rgx.findall(r'[\(=]', expose_call) == [], msg
-                        expose_calls.add(expose_call)
-                    js_functions.update(expose_calls)
+                    js_functions.update(_find_exposed_js_functions(file.read()))
             except UnicodeDecodeError:
                 pass    # Malformed file probably
+
+    for reserved in sorted(js_functions & _RESERVED):
+        print(f'Eel: the JavaScript function "{reserved}" has the same name as eel.{reserved}() in Python and '
+              f'cannot be called. Expose it with another name: eel.expose({reserved}, "my_{reserved}")', file=sys.stderr)
+    js_functions -= _RESERVED
 
     _js_functions = list(js_functions)
     for js_function in _js_functions:
@@ -202,7 +249,9 @@ def start(
         default_path: str = 'index.html',
         app: btl.Bottle = btl.default_app(),
         shutdown_delay: float = 1.0,
-        suppress_error: bool = False) -> None:
+        suppress_error: bool = False,
+        allowed_origins: Optional[List[str]] = None,
+        jinja_globals: Optional[Dict[str, Any]] = None) -> None:
     '''Start the Eel app.
 
     Suppose you put all the frontend files in a directory called
@@ -275,6 +324,13 @@ def start(
     :param suppress_error: Temporary (suppressible) error message to inform
         users of breaking API change for v1.0.0. Set to `True` to suppress
         the error message.
+    :param allowed_origins: Websites which may call the exposed Python
+        functions, e.g. :code:`['https://my-app.example']`. Pages served by Eel
+        and pages from `localhost` (such as a development server) always can.
+        Use :code:`['*']` to allow every website, which is dangerous.
+        *Default:* `None`.
+    :param jinja_globals: Variables and functions which are available in all
+        :mod:`jinja2` templates. *Default:* `None`.
     '''
     _start_args.update({
         'mode': mode,
@@ -294,13 +350,9 @@ def start(
         'app': app,
         'shutdown_delay': shutdown_delay,
         'suppress_error': suppress_error,
+        'allowed_origins': allowed_origins or [],
+        'jinja_globals': jinja_globals or {},
     })
-
-    if _start_args['port'] == 0:
-        sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-        sock.bind(('localhost', 0))
-        _start_args['port'] = sock.getsockname()[1]
-        sock.close()
 
     if _start_args['jinja_templates'] is not None:
         from jinja2 import Environment, FileSystemLoader, select_autoescape
@@ -311,6 +363,7 @@ def start(
             loader=FileSystemLoader(templates_path),
             autoescape=select_autoescape(['html', 'xml'])
         )
+        _start_args['jinja_env'].globals.update(_start_args['jinja_globals'])
 
     # verify shutdown_delay is correct value
     if not isinstance(_start_args['shutdown_delay'], (int, float)):
@@ -319,36 +372,54 @@ def start(
             'got a {}'.format(type(_start_args['shutdown_delay']))
         )
 
-    # Launch the browser to the starting URLs
-    show(*start_urls)
-
-    def run_lambda() -> None:
-        if _start_args['all_interfaces'] is True:
-            HOST = '0.0.0.0'
-        else:
-            if not isinstance(_start_args['host'], str):
-                raise TypeError("'host' start_arg/option must be of type str")
-            HOST = _start_args['host']
-
-        app = _start_args['app']
-
-        if isinstance(app, btl.Bottle):
-            register_eel_routes(app)
-        else:
-            register_eel_routes(btl.default_app())
-
-        btl.run(
-            host=HOST,
-            port=_start_args['port'],
-            server=wbs.GeventWebSocketServer,
-            quiet=True,
-            app=app)  # Always returns None
-
-    # Start the webserver
-    if _start_args['block']:
-        run_lambda()
+    if _start_args['all_interfaces'] is True:
+        HOST = '0.0.0.0'
     else:
-        spawn(run_lambda)
+        if not isinstance(_start_args['host'], str):
+            raise TypeError("'host' start_arg/option must be of type str")
+        HOST = _start_args['host']
+
+    app = _start_args['app']
+    register_eel_routes(app if isinstance(app, btl.Bottle) else btl.default_app())
+
+    # Start the webserver before the browser: the page can load at once, and a port which is already in use is
+    # reported here instead of showing a window of another app
+    global _server, _stopping
+    _stopping = False
+    server = _server = gvt.pywsgi.WSGIServer((HOST, int(_start_args['port'])), app, handler_class=WebSocketHandler)
+    server.start()
+    _start_args['port'] = server.server_port    # Was 0 if the port is picked automatically
+
+    # Launch the browser to the starting URLs
+    try:
+        show(*start_urls)
+    except BaseException:
+        server.stop()
+        raise
+
+    if _start_args['block']:
+        server.serve_forever()    # Until eel.stop() is called
+
+
+def stop(close_windows: bool = True) -> None:
+    '''Stop the Eel app.
+
+    The webserver is stopped, and :func:`eel.start()` returns if it was
+    blocking. It can be called from an exposed function, for example by a
+    "Quit" button.
+
+    :param close_windows: Whether to close the windows of the app as well.
+        Browsers only allow this for windows in App Mode. *Default:* `True`.
+    '''
+    global _stopping
+    if _server is None or _stopping:
+        return
+    _stopping = True
+    if close_windows:
+        for _, ws in list(_websockets):
+            _repeated_send(ws, _safe_json({'stop': True}))
+    # Leave a moment to send the messages, and the return value of the function which called us
+    gvt.spawn_later(0.1, _server.stop, timeout=1)
 
 
 def show(*start_urls: str) -> None:
@@ -430,7 +501,7 @@ def _eel() -> str:
                       'pages':   _start_args['geometry']}
 
     page = _eel_js.replace('/** _py_functions **/',
-                           '_py_functions: %s,' % list(_exposed_functions.keys()))
+                           '_py_functions: %s,' % _safe_json(list(_exposed_functions.keys())))
     page = page.replace('/** _start_geometry **/',
                         '_start_geometry: %s,' % _safe_json(start_geometry))
     btl.response.content_type = 'application/javascript'
@@ -462,37 +533,93 @@ def _static(path: str) -> btl.Response:
     return response
 
 
-def _websocket(ws: WebSocketT) -> None:
-    global _websockets
+def _is_allowed_origin(origin: Optional[str], host: str) -> bool:
+    '''Whether a page may call Python.
+
+    Browsers let every website connect to servers on this computer, and leave it to the server to refuse. Without this
+    check, any website the user visits while the app is running could call the exposed functions.
+    '''
+    allowed = _start_args.get('allowed_origins') or []
+    if not origin or '*' in allowed or origin.rstrip('/') in [a.rstrip('/') for a in allowed]:
+        return True    # Browsers always send the origin; other programs do not have to
+    try:
+        parts = urlsplit(origin)
+        name = parts.hostname
+    except ValueError:
+        return False
+    if name in ('localhost', '127.0.0.1', '::1'):
+        return True
+    own = _start_args.get('host')
+    if _start_args.get('all_interfaces') or own in ('0.0.0.0', '::', ''):
+        return parts.netloc.lower() == host.lower()
+    # `host` in the request is not enough here: a website can point its own name to this computer (DNS rebinding)
+    return name is not None and name == own
+
+
+def _websocket() -> Any:
+    ws: Optional[WebSocketT] = btl.request.environ.get('wsgi.websocket')
+    if ws is None:
+        return btl.HTTPResponse('This address is only for the connection of eel.js', status=400)
+
+    origin = btl.request.environ.get('HTTP_ORIGIN')
+    if not _is_allowed_origin(origin, btl.request.environ.get('HTTP_HOST', '')):
+        print(f'Eel refused a connection from the website {origin!r}. If this is your own page, '
+              f'use eel.start(..., allowed_origins=[{origin!r}])', file=sys.stderr)
+        # Written by hand, because ws.close() of gevent-websocket sends a wrong code. 1008 tells eel.js to give up.
+        reason = (1008).to_bytes(2, 'big') + b'origin not allowed'
+        try:
+            ws.raw_write(bytes([0x88, len(reason)]) + reason)
+            ws.raw_write = lambda _data: None    # It would send a second one, which browsers treat as an error
+            # Throw away what the website sends until it has seen this, or the message would get lost
+            with gvt.Timeout(2, False):
+                while ws.receive() is not None:
+                    pass
+        except (WebSocketError, OSError):
+            pass
+        return None
 
     for js_function in _js_functions:
         _import_js_function(js_function)
 
+    _send_locks[id(ws)] = gvt.lock.BoundedSemaphore()
     page = btl.request.query.page
-    if page not in _mock_queue_done:
-        for call in _mock_queue:
-            _repeated_send(ws, _safe_json(call))
-        _mock_queue_done.add(page)
+    connection = (page, ws)
+    try:
+        if page not in _mock_queue_done:
+            _mock_queue_done.add(page)
+            for call in list(_mock_queue):
+                _repeated_send(ws, _safe_json(call))
 
-    _websockets += [(page, ws)]
+        _websockets.append(connection)
 
-    while True:
-        msg = ws.receive()
-        if msg is not None:
-            message = jsn.loads(msg)
+        while True:
+            try:
+                msg = ws.receive()
+            except (WebSocketError, OSError):
+                break    # The connection broke without being closed
+            if msg is None:
+                break
+            try:
+                message = jsn.loads(msg)
+            except ValueError:
+                print('Invalid message received: ', msg, file=sys.stderr)
+                continue
             spawn(_process_message, message, ws)
-        else:
-            _websockets.remove((page, ws))
-            break
+    finally:
+        if connection in _websockets:
+            _websockets.remove(connection)
+        _send_locks.pop(id(ws), None)
 
-    _websocket_close(page)
+    if not _stopping:
+        _websocket_close(page)
+    return None
 
 
 BOTTLE_ROUTES: Dict[str, Tuple[Callable[..., Any], Dict[Any, Any]]] = {
     "/eel.js": (_eel, dict()),
     "/": (_root, dict()),
     "/<path:path>": (_static, dict()),
-    "/eel": (_websocket, dict(apply=[wbs.websocket]))
+    "/eel": (_websocket, dict())
 }
 
 
@@ -528,12 +655,15 @@ def _safe_json(obj: Any) -> str:
 
 
 def _repeated_send(ws: WebSocketT, msg: str) -> None:
-    for attempt in range(100):
+    # Large messages are sent in pieces. Only one greenlet may send at a time, or the pieces of two messages mix.
+    lock = _send_locks.get(id(ws))
+    if lock is None:
+        return    # Already closed
+    with lock:
         try:
             ws.send(msg)
-            break
-        except Exception:
-            sleep(0.001)
+        except (WebSocketError, OSError):
+            pass    # The window is gone; the loop in _websocket() deals with it
 
 
 def _process_message(message: Dict[str, Any], ws: WebSocketT) -> None:
@@ -555,32 +685,49 @@ def _process_message(message: Dict[str, Any], ws: WebSocketT) -> None:
                                         'error': error_info,}))
     elif 'return' in message:
         call_id = message['return']
+        ok = message.get('status', 'ok') == 'ok'
         if call_id in _call_return_callbacks:
-            callback, error_callback = _call_return_callbacks.pop(call_id)
-            if message['status'] == 'ok':
-                callback(message['value'])
-            elif message['status'] == 'error' and error_callback is not None:
-                error_callback(message['error'], message['stack'])
-        else:
-            _call_return_values[call_id] = message['value']
+            callbacks = _call_return_callbacks.pop(call_id)
+            _give_result(callbacks, ok, message.get('value') if ok else message.get('error'), message.get('stack'))
+        elif call_id in _call_return_values:
+            result = _call_return_values.pop(call_id)
+            result.ok = ok
+            result.value = message.get('value') if ok else message.get('error')
+            result.stack = message.get('stack')
+            result.ready.set()
 
     else:
         print('Invalid message received: ', message)
 
 
+def _give_result(callbacks: Tuple[Callable[..., Any], Optional[Callable[..., Any]]], ok: bool, value: Any, stack: Any) -> None:
+    callback, error_callback = callbacks
+    if ok:
+        callback(value)
+    elif error_callback is not None:
+        error_callback(value, stack)
+    else:
+        _print_js_error(value, stack)
+
+
+def _print_js_error(error: Any, stack: Any) -> None:
+    print(f'Error in a JavaScript function called from Python: {error}\n{stack or ""}', file=sys.stderr)
+
+
 def _get_real_path(path: str) -> str:
     if getattr(sys, 'frozen', False):
-        return os.path.join(sys._MEIPASS, path)  # type: ignore # sys._MEIPASS is dynamically added by PyInstaller
+        # PyInstaller sets _MEIPASS; cx_Freeze puts the files next to the program
+        return os.path.join(getattr(sys, '_MEIPASS', os.path.dirname(sys.executable)), path)
     else:
         return os.path.abspath(path)
 
 
 def _mock_js_function(f: str) -> None:
-    exec('%s = lambda *args: _mock_call("%s", args)' % (f, f), globals())
+    _js_api[f] = lambda *args: _mock_call(f, args)
 
 
 def _import_js_function(f: str) -> None:
-    exec('%s = lambda *args: _js_call("%s", args)' % (f, f), globals())
+    _js_api[f] = lambda *args: _js_call(f, args)
 
 
 def _call_object(name: str, args: Any) -> Dict[str, Any]:
@@ -599,24 +746,34 @@ def _mock_call(name: str, args: Any) -> Callable[[Optional[Callable[..., Any]], 
 
 def _js_call(name: str, args: Any) -> Callable[[Optional[Callable[..., Any]], Optional[Callable[..., Any]]], Any]:
     call_object = _call_object(name, args)
-    for _, ws in _websockets:
-        _repeated_send(ws, _safe_json(call_object))
-    return _call_return(call_object)
+    return_func = _call_return(call_object)    # Before sending: the answer can arrive while we still send
+    msg = _safe_json(call_object)
+    for _, ws in list(_websockets):
+        _repeated_send(ws, msg)
+    return return_func
 
 
 def _call_return(call: Dict[str, Any]) -> Callable[[Optional[Callable[..., Any]], Optional[Callable[..., Any]]], Any]:
-    global _js_result_timeout
     call_id = call['call']
+    result = _call_return_values[call_id] = _Result()
 
     def return_func(callback: Optional[Callable[..., Any]] = None,
                     error_callback: Optional[Callable[..., Any]] = None) -> Any:
         if callback is not None:
-            _call_return_callbacks[call_id] = (callback, error_callback)
-        else:
-            for w in range(_js_result_timeout):
-                if call_id in _call_return_values:
-                    return _call_return_values.pop(call_id)
-                sleep(0.001)
+            if result.ready.is_set():
+                spawn(_give_result, (callback, error_callback), result.ok, result.value, result.stack)
+            else:
+                _call_return_callbacks[call_id] = (callback, error_callback)
+            return None
+        if not result.ready.wait(_js_result_timeout / 1000):
+            return None
+        if not result.ok:
+            _print_js_error(result.value, result.stack)
+            return None
+        return result.value
+
+    # Nobody can ask for the result any more when the function above is gone, so do not keep it
+    weakref.finalize(return_func, _call_return_values.pop, call_id, None).atexit = False
     return return_func
 
 
@@ -652,3 +809,14 @@ def _set_response_headers(response: btl.Response) -> None:
     if _start_args['disable_cache']:
         # https://stackoverflow.com/a/24748094/280852
         response.set_header('Cache-Control', 'no-store')
+
+
+# Names which functions from JavaScript may not replace
+_RESERVED: Set[str] = set(globals())
+
+
+def __getattr__(name: str) -> Any:
+    if name in _js_api:
+        return _js_api[name]
+    raise AttributeError(f"module 'eel' has no attribute '{name}'. If it is a JavaScript function, expose it with "
+                         f"eel.expose({name}) in a file inside the folder given to eel.init()")

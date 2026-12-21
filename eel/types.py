@@ -1,12 +1,9 @@
 from __future__ import annotations
-from typing import Union, Dict, List, Tuple, Callable, Optional, Any, TYPE_CHECKING
-from typing_extensions import Literal, TypedDict, TypeAlias
+from typing import Union, Dict, List, Literal, Tuple, Callable, Optional, Any, TypeAlias, TypedDict, TYPE_CHECKING
 from bottle import Bottle
 
-# This business is slightly awkward, but needed for backward compatibility,
-# because Python <3.10 doesn't support TypeAlias, jinja2 may not be available
-# at runtime, and geventwebsocket.websocket doesn't have type annotations so
-# that direct imports will raise an error.
+# jinja2 may not be available at runtime, and geventwebsocket.websocket doesn't
+# have type annotations so that direct imports will raise an error.
 if TYPE_CHECKING:
     from jinja2 import Environment
     JinjaEnvironmentT: TypeAlias = Environment
@@ -36,6 +33,8 @@ OptionsDictT = TypedDict(
         'app': Bottle,
         'shutdown_delay': float,
         'suppress_error': bool,
+        'allowed_origins': List[str],
+        'jinja_globals': Dict[str, Any],
         'jinja_env': JinjaEnvironmentT,
     },
     total=False

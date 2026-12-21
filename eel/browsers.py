@@ -1,9 +1,9 @@
 from __future__ import annotations
-import subprocess as sps
 import webbrowser as wbr
 from typing import Union, List, Dict, Iterable, Optional
 from types import ModuleType
 
+from eel import launch
 from eel.types import OptionsDictT
 import eel.chrome as chm
 import eel.electron as ele
@@ -63,8 +63,7 @@ def open(start_pages: Iterable[Union[str, Dict[str, str]]], options: OptionsDict
         # Just run whatever command the user provided
         if not isinstance(options['cmdline_args'], list):
             raise TypeError("'cmdline_args' option must be of type List[str]")
-        sps.Popen(options['cmdline_args'],
-                  stdout=sps.PIPE, stderr=sps.PIPE, stdin=sps.PIPE)
+        launch.run(options['cmdline_args'], show_output=True)
     elif mode in _browser_modules:
         # Run with a specific browser
         browser_module = _browser_modules[mode]
@@ -72,7 +71,11 @@ def open(start_pages: Iterable[Union[str, Dict[str, str]]], options: OptionsDict
         if path is None:
             # Don't know this browser's path, try and find it ourselves
             path = browser_module.find_path()
-            _browser_paths[mode] = path
+            if path is None and mode == 'chrome':
+                # Edge is part of Windows and shows apps in the same way
+                path = edge.find_path()
+            if path is not None:
+                _browser_paths[mode] = path
 
         if path is not None:
             browser_module.run(path, options, start_urls)
