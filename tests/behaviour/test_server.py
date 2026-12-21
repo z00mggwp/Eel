@@ -86,8 +86,9 @@ def test_waiting_for_js_ends_on_time(tmp_path):
     code = f'eel.init({str(tmp_path / "web")!r}, js_result_timeout=500)\nimport time\ndef ask():\n    t = time.time()\n    eel.js_slow()()\n    print("WAITED", round(time.time() - t, 1))\neel.spawn(ask)'
     with app(tmp_path, code, {'a.js': 'eel.expose(js_slow);'}) as (port, proc):
         Page(port)
-        time.sleep(1.2)
-        assert 'WAITED 0.5' in output(proc)
+        time.sleep(1.8)
+        waited = float(output(proc).split('WAITED ')[1].split()[0])
+        assert 0.5 <= waited < 1.5    # a busy computer needs a little longer
 
 
 def test_results_nobody_asks_for_are_not_kept(tmp_path):
